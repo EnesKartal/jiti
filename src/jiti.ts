@@ -6,9 +6,10 @@ import type {
   EvalModuleOptions,
   JitiResolveOptions,
 } from "./types";
+import { existsSync } from "node:fs";
 import { platform } from "node:os";
 import { fileURLToPath, pathToFileURL } from "mlly";
-import { join, dirname } from "pathe";
+import { join, dirname, resolve } from "pathe";
 import escapeStringRegexp from "escape-string-regexp";
 import { normalizeAliases } from "pathe/utils";
 import pkg from "../package.json";
@@ -49,22 +50,34 @@ export default function createJiti(
       ? normalizeAliases(opts.alias || {})
       : undefined;
 
+  // If filename is dir, createRequire goes with parent directory, so we need fakepath
+  if (!filename) {
+    filename = process.cwd();
+  }
+  if (!isNested && isDir(filename)) {
+    filename = join(filename, "_index.js");
+  }
+
   // Initialize tsconfig paths matcher (lazy-loaded to avoid cost when disabled)
-  let resolveTsConfigPaths: ((specifier: string) => string[]) | undefined;
+  let resolveTsConfigPaths:
+    | ((specifier: string, parentFile?: string) => string[])
+    | undefined;
   if (opts.tsconfigPaths) {
-    const { getTsconfig, createPathsMatcher } =
+    const getTsconfigModule =
       require("get-tsconfig") as typeof import("get-tsconfig");
     const searchPath =
       typeof opts.tsconfigPaths === "string"
         ? opts.tsconfigPaths
         : dirname(filename);
-    const tsconfig = getTsconfig(searchPath);
+    const tsconfig = getTsconfigModule.getTsconfig(searchPath);
     if (tsconfig) {
-      resolveTsConfigPaths = createPathsMatcher(tsconfig)!;
+      resolveTsConfigPaths = createTsConfigPathsResolver(
+        tsconfig,
+        getTsconfigModule,
+      );
     }
   }
 
-  // List of modules to force transform or native
   const nativeModules = ["typescript", "jiti", ...(opts.nativeModules || [])];
   const isNativeRe = new RegExp(
     `node_modules/(${nativeModules
@@ -78,14 +91,6 @@ export default function createJiti(
       .map((m) => escapeStringRegexp(m))
       .join("|")})/`,
   );
-
-  // If filename is dir, createRequire goes with parent directory, so we need fakepath
-  if (!filename) {
-    filename = process.cwd();
-  }
-  if (!isNested && isDir(filename)) {
-    filename = join(filename, "_index.js");
-  }
 
   const url = pathToFileURL(filename);
 
@@ -192,4 +197,85 @@ export default function createJiti(
   ) as Jiti;
 
   return jiti;
+}
+
+function createTsConfigPathsResolver(
+  rootTsconfig: import("get-tsconfig").TsConfigResult,
+  {
+    parseTsconfig,
+    createPathsMatcher,
+    createFilesMatcher,
+  }: typeof import("get-tsconfig"),
+): ((specifier: string, parentFile?: string) => string[]) | undefined {
+  const visited = new Set<string>([resolve(rootTsconfig.path)]);
+  const parseCache = new Map<string, string>();
+  const queue = [rootTsconfig];
+  const referencedConfigs: import("get-tsconfig").TsConfigResult[] = [];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const ref of current.config.references || []) {
+      if (!ref?.path) {
+        continue;
+      }
+      let refPath = resolve(dirname(current.path), ref.path);
+      if (isDir(refPath)) {
+        refPath = join(refPath, "tsconfig.json");
+      }
+      if (visited.has(refPath) || !existsSync(refPath)) {
+        continue;
+      }
+      visited.add(refPath);
+      try {
+        const refConfig = {
+          path: refPath,
+          config: parseTsconfig(refPath, parseCache),
+        };
+        referencedConfigs.push(refConfig);
+        queue.push(refConfig);
+      } catch {
+        // Ignore invalid referenced tsconfig files
+      }
+    }
+  }
+
+  // Check referenced projects before root so more specific project configs take precedence
+  const matchers: Array<{
+    matchFile: ReturnType<typeof createFilesMatcher>;
+    matchPaths: NonNullable<ReturnType<typeof createPathsMatcher>>;
+  }> = [];
+  for (const tsconfig of [...referencedConfigs, rootTsconfig]) {
+    const matchPaths = createPathsMatcher(tsconfig);
+    if (matchPaths) {
+      matchers.push({
+        matchFile: createFilesMatcher(tsconfig),
+        matchPaths,
+      });
+    }
+  }
+
+  if (matchers.length === 0) {
+    return undefined;
+  }
+
+  if (matchers.length === 1 && referencedConfigs.length === 0) {
+    return matchers[0].matchPaths;
+  }
+
+  return (specifier: string, parentFile?: string) => {
+    const activeMatchers = parentFile
+      ? matchers.filter((m) => Boolean(m.matchFile(parentFile)))
+      : [];
+    const targetMatchers =
+      activeMatchers.length > 0 ? activeMatchers : matchers;
+    const candidates: string[] = [];
+    for (const m of targetMatchers) {
+      for (const candidate of m.matchPaths(specifier)) {
+        if (!candidates.includes(candidate)) {
+          candidates.push(candidate);
+        }
+      }
+    }
+    return candidates;
+  };
 }

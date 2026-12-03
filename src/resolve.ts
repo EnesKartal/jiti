@@ -22,9 +22,19 @@ export function jitiResolve(
     return id;
   }
 
+  // Resolve parent URL
+  let parentURL = options?.parentURL || ctx.url;
+  if (isDir(parentURL)) {
+    parentURL = join(parentURL as string, "_index.js");
+  }
+
   // Resolve tsconfig paths
   if (ctx.resolveTsConfigPaths && !options.skipTsConfigPaths) {
-    const candidates = ctx.resolveTsConfigPaths(id);
+    const parentFile =
+      typeof parentURL === "string" && !parentURL.startsWith("file://")
+        ? parentURL
+        : fileURLToPath(parentURL);
+    const candidates = ctx.resolveTsConfigPaths(id, parentFile);
     for (const candidate of candidates) {
       const resolved = jitiResolve(ctx, candidate, {
         ...options,
@@ -40,12 +50,6 @@ export function jitiResolve(
   // Resolve alias
   if (ctx.alias) {
     id = resolveAlias(id, ctx.alias);
-  }
-
-  // Resolve parent URL
-  let parentURL = options?.parentURL || ctx.url;
-  if (isDir(parentURL)) {
-    parentURL = join(parentURL as string, "_index.js");
   }
 
   // Try resolving with ESM compatible Node.js resolution in async context
